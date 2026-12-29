@@ -1,7 +1,7 @@
 """Generate several first-order Nastran surface meshes from one STEP file."""
 
 from itertools import product
-from math import acos, ceil, degrees, inf, isfinite, nextafter, sqrt
+from math import acos, ceil, degrees, floor, inf, isfinite, nextafter, sqrt
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,9 +12,20 @@ import numpy as np
 MAX_PREVIEW_MESHES = 40
 
 # ------------------------------------------------------------
-# Mesh parameter sweep. All lengths and box bounds are in meters.
+# Wavelength limit on the requested mesh size.
+# ------------------------------------------------------------
+# Frequency used only for mesh sizing. It is NOT the MoM solver frequency:
+# keep the MESH_ prefix and set the two values separately.
+MESH_FREQUENCY_HZ = 1.0e9
+# The requested size never exceeds the free-space wavelength divided by this.
+MESH_ELEMENTS_PER_WAVELENGTH = 10
+SPEED_OF_LIGHT_M_S = 299792458.0
+
+# ------------------------------------------------------------
+# Mesh parameter sweep. All lengths are in meters.
 # ------------------------------------------------------------
 # Global upper bound on Gmsh's requested size, not on measured edge lengths.
+# Values above the wavelength limit are reduced to that limit.
 SIZE_M = tuple(round(0.1 + i * (0.50 - 0.01) / 10, 12) for i in range(2))  
 # Lower bound on the requested size. Zero leaves the lower bound disabled.
 MIN_SIZE_M = (0.0,)
@@ -24,14 +35,6 @@ CURVATURE_ELEMENTS_PER_TURN = (0, 48)
 # Gmsh surface algorithms: 6 = Frontal-Delaunay, 5 = Delaunay.
 ALGORITHMS = (6,)
 SEEDS = (1,)
-
-# Add box-refined variants alongside the same settings without a box.
-USE_LOCAL_BOX = False
-# Bounds are (xmin, ymin, zmin, xmax, ymax, zmax) after STEP rotation.
-BOX_BOUNDS_M = (0.12, -0.10, 0.12, 0.22, 0.10, 0.32)
-BOX_SIZE_M = (0.015, 0.025, 0.035)
-# Width of the transition outside the box. Zero makes the change abrupt.
-TRANSITION_M = (0.0, 0.025, 0.05)
 
 # Add edge-refined variants alongside cases without edge refinement.
 USE_EDGE_REFINEMENT = True
@@ -47,14 +50,33 @@ EDGE_TRANSITION_DISTANCE_M = (0.035,)
 CREASE_ANGLE_DEG = (25,)
 
 
-def _build_mesh_variants():
+def _wavelength_size_limit():
+    """Return the largest requested size allowed at MESH_FREQUENCY_HZ, in meters."""
+    if not isfinite(MESH_FREQUENCY_HZ) or MESH_FREQUENCY_HZ <= 0:
+        raise ValueError("MESH_FREQUENCY_HZ must be positive and finite.")
+    if not isfinite(MESH_ELEMENTS_PER_WAVELENGTH) or MESH_ELEMENTS_PER_WAVELENGTH <= 0:
+        raise ValueError("MESH_ELEMENTS_PER_WAVELENGTH must be positive and finite.")
+    limit = SPEED_OF_LIGHT_M_S / MESH_FREQUENCY_HZ / MESH_ELEMENTS_PER_WAVELENGTH
+    if not isfinite(limit * 1e6) or limit < 1e-6:
+        raise ValueError("The wavelength size limit must be finite and at least 1 micrometer.")
+    return floor(limit * 1e6) / 1e6  # Round down to 1 um so the limit is never exceeded.
+
+
+def build_mesh_variants(*, curvature_floor_m=0.0):
     """Construct deterministic names and settings from the sweep axes."""
     variants = {}
+    limit = _wavelength_size_limit()
+    sizes = dict.fromkeys(min(size, limit) for size in SIZE_M)  # Drop sizes that became equal.
     for size, minimum, curvature, algorithm, seed in product(
-        SIZE_M, MIN_SIZE_M, CURVATURE_ELEMENTS_PER_TURN, ALGORITHMS, SEEDS,
+        sizes, MIN_SIZE_M, CURVATURE_ELEMENTS_PER_TURN, ALGORITHMS, SEEDS,
     ):
+        if curvature and minimum == 0:
+            # At an ogive tip the curvature radius approaches zero.
+            minimum = min(curvature_floor_m, size)
         name = f"h_{size}_min_{minimum}_curv_{curvature}_alg_{algorithm}_seed_{seed}".replace(".", "p")
         settings = {
+            "mesh_frequency_hz": MESH_FREQUENCY_HZ,
+            "mesh_elements_per_wavelength": MESH_ELEMENTS_PER_WAVELENGTH,
             "size_m": size,
             "min_size_m": minimum,
             "curvature_elements_per_turn": curvature,
@@ -62,16 +84,6 @@ def _build_mesh_variants():
             "seed": seed,
         }
         variants[name] = settings
-        if USE_LOCAL_BOX:
-            for local_size, transition in product(BOX_SIZE_M, TRANSITION_M):
-                # A box larger than the global size or below its floor cannot refine as requested.
-                if not minimum <= local_size < size:
-                    continue
-                suffix = f"box_{local_size}_tr_{transition}".replace(".", "p")
-                variants[f"{name}_{suffix}"] = {
-                    **settings,
-                    "boxes": [{"bounds": BOX_BOUNDS_M, "size_m": local_size, "transition_m": transition}],
-                }
     if USE_EDGE_REFINEMENT:
         for name, settings in tuple(variants.items()):
             for edge_size, distance, transition, angle in product(
@@ -94,7 +106,7 @@ def _build_mesh_variants():
     return variants
 
 
-MESH_VARIANTS = _build_mesh_variants()
+MESH_VARIANTS = build_mesh_variants()
 
 
 def _import_step_in_meters(step_path, sew_faces):
@@ -178,10 +190,13 @@ def _edge_field(field, settings, minimum, size):
 
 
 def _configure_mesh(settings):
-    """Apply global, curvature, box, and edge sizes."""
+    """Apply global, curvature, and edge sizes."""
     size = float(settings["size_m"])
     if not isfinite(size) or size <= 0:
         raise ValueError("size_m must be positive and finite.")
+    if "boxes" in settings:
+        raise ValueError("Box refinement is no longer supported.")
+    size = min(size, _wavelength_size_limit())  # Also enforce the cap for custom variants.
     minimum = float(settings.get("min_size_m", 0))
     if not isfinite(minimum) or not 0 <= minimum <= size:
         raise ValueError("min_size_m must be between zero and size_m.")
@@ -205,37 +220,11 @@ def _configure_mesh(settings):
     for name, value in options.items():
         gmsh.option.setNumber(f"Mesh.{name}", value)
 
-    field = gmsh.model.mesh.field
-    fields = []
-    for box in settings.get("boxes", ()):
-        bounds = tuple(box["bounds"])
-        local_size = float(box["size_m"])
-        transition = float(box.get("transition_m", 0))
-        if (len(bounds) != 6 or not all(isfinite(value) for value in bounds)
-                or any(low >= high for low, high in zip(bounds[:3], bounds[3:]))):
-            raise ValueError("A box requires six finite bounds with min < max on each axis.")
-        if not isfinite(local_size) or not 0 < local_size <= size:
-            raise ValueError("Box size_m must be positive and no larger than the global size_m.")
-        if not isfinite(transition) or transition < 0:
-            raise ValueError("Box transition_m must be finite and nonnegative.")
-
-        tag = field.add("Box")
-        for name, value in zip(("XMin", "YMin", "ZMin", "XMax", "YMax", "ZMax"), bounds):
-            field.setNumber(tag, name, value)
-        field.setNumber(tag, "VIn", local_size)
-        field.setNumber(tag, "VOut", size)
-        field.setNumber(tag, "Thickness", transition)
-        fields.append(tag)
-
     if "edge_refinement" in settings:
+        field = gmsh.model.mesh.field
         edge = _edge_field(field, settings["edge_refinement"], minimum, size)
         if edge is not None:
-            fields.append(edge)
-
-    if fields:
-        combined = field.add("Min")
-        field.setNumbers(combined, "FieldsList", fields)
-        field.setAsBackgroundMesh(combined)
+            field.setAsBackgroundMesh(edge)
 
 
 def _write_nas(output):
@@ -338,6 +327,8 @@ def tessellate_step(step_path, output_directory, variants=MESH_VARIANTS, *,
     if gmsh.isInitialized():
         raise RuntimeError("tessellate_step requires its own Gmsh session.")
 
+    print(f"Mesh size limit: {_wavelength_size_limit()} m "
+          f"(wavelength/{MESH_ELEMENTS_PER_WAVELENGTH} at {MESH_FREQUENCY_HZ / 1e9:g} GHz)")
     outputs = {}
     gmsh.initialize(readConfigFiles=False)
     try:

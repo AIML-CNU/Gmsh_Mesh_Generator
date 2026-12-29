@@ -4,18 +4,21 @@ Dimensions and rotation centers are in meters. Rotation angles are in
 degrees and are applied about the global X, Y, and Z axes in that order.
 The shapes are centered on the origin before rotation. For a dihedral,
 the origin is the midpoint of the hinge, which lies along the X axis.
+An ogive lies along the Z axis with its tip toward +Z and its base open.
 
 The STEP file declares millimeters. Enable Geometry.OCCSewFaces when
-importing a dihedral or open cylinder to reconnect its shared edges.
+importing a dihedral, open cylinder, or zero-thickness ogive to reconnect
+its shared edges.
 
 Examples
 --------
 python make_geometry.py plate plate_1x1.step --length 1 --width 1
 python make_geometry.py cylinder cylinder_open.step --radius 0.5 --height 1 --open-top
+python make_geometry.py ogive ogive.step --diameter 0.2 --length 0.3
 """
 
 import argparse
-from math import cos, isfinite, radians, sin
+from math import cos, isfinite, pi, radians, sin, sqrt
 from pathlib import Path
 from shutil import copyfileobj
 from uuid import uuid4
@@ -29,6 +32,7 @@ SHAPE_PARAMETERS = {
     "cube": ("side",),
     "dihedral": ("length", "width1", "width2", "angle_deg"),
     "cylinder": ("radius", "height"),
+    "ogive": ("diameter", "length"),
 }
 
 # OpenCASCADE's STEP writer stores its geometry in millimeters.
@@ -75,6 +79,41 @@ def _add_cylinder(radius, height, open_top):
     return [face for face in faces if face != top]
 
 
+def _add_ogive(diameter, length, thickness):
+    """Make an open-base tangent ogive: a sheet, or a solid wall if thickness > 0."""
+    occ = gmsh.model.occ
+    radius = diameter / 2
+    base_z = -length / 2
+    # The generating arc is tangent to the Z direction at the base.
+    arc_radius = length**2 / diameter + diameter / 4
+    center_x = radius - arc_radius
+    center = occ.addPoint(center_x, 0, base_z)
+    base = occ.addPoint(radius, 0, base_z)
+    tip = occ.addPoint(0, 0, base_z + length)
+    outer = occ.addCircleArc(base, center, tip)
+    profile = [(1, outer)]
+    if thickness:
+        inner_length = sqrt((radius - thickness) * (2 * arc_radius - radius - thickness))
+        inner_base = occ.addPoint(radius - thickness, 0, base_z)
+        inner_tip = occ.addPoint(0, 0, base_z + inner_length)
+        profile.extend([(1, occ.addCircleArc(inner_tip, center, inner_base)),
+                        (1, occ.addLine(inner_base, base))])
+
+    # A full turn can produce a degenerate STEP surface at the tip.
+    first = [dt for dt in occ.revolve(profile, 0, 0, 0, 0, 0, 1, pi) if dt[0] == 2]
+    second = occ.copy(first)
+    occ.rotate(second, 0, 0, 0, 0, 0, 1, pi)
+    ogive = first + second
+    if thickness:
+        shell = occ.addSurfaceLoop([tag for _, tag in ogive], sewing=True)
+        ogive = [(3, occ.addVolume([shell]))]
+
+    # Drop construction entities. Gmsh keeps the ones that bound the ogive.
+    for lower in range(ogive[0][0] - 1, -1, -1):
+        occ.remove(occ.getEntities(lower))
+    return ogive
+
+
 def make_geometry(
     shape,
     output_path,
@@ -87,6 +126,8 @@ def make_geometry(
     width1=None,
     width2=None,
     angle_deg=None,
+    diameter=None,
+    thickness=0,
     open_top=False,
     rotation_deg=(0, 0, 0),
     rotation_center_m=(0, 0, 0),
@@ -99,6 +140,7 @@ def make_geometry(
     parameters = {
         "length": length, "width": width, "radius": radius, "side": side,
         "height": height, "width1": width1, "width2": width2, "angle_deg": angle_deg,
+        "diameter": diameter,
     }
     required = SHAPE_PARAMETERS[shape]
     for name, value in parameters.items():
@@ -112,6 +154,13 @@ def make_geometry(
         raise ValueError("Dihedral angle_deg must be strictly between 0 and 180.")
     if open_top and shape != "cylinder":
         raise ValueError("open_top is only supported for a cylinder.")
+    if shape == "ogive":
+        if length <= diameter / 2:
+            raise ValueError("Ogive length must be greater than half its diameter.")
+        if not 0 <= thickness < diameter / 2:
+            raise ValueError("Ogive thickness must be zero (sheet) or less than half its diameter.")
+    elif thickness:
+        raise ValueError("thickness is only supported for an ogive.")
     if len(rotation_deg) != 3 or not all(isfinite(value) for value in rotation_deg):
         raise ValueError("rotation_deg must contain three finite X, Y, Z angles.")
     if len(rotation_center_m) != 3 or not all(isfinite(value) for value in rotation_center_m):
@@ -150,6 +199,8 @@ def make_geometry(
             entities = [(3, occ.addBox(-edge / 2, -edge / 2, -edge / 2, edge, edge, edge))]
         elif shape == "dihedral":
             entities = _add_dihedral(**dimensions, angle_deg=angle_deg)
+        elif shape == "ogive":
+            entities = _add_ogive(**dimensions, thickness=thickness * MM_PER_METER)
         else:
             entities = _add_cylinder(**dimensions, open_top=open_top)
 
@@ -186,9 +237,11 @@ def main():
     )
     parser.add_argument("shape", choices=SHAPE_PARAMETERS)
     parser.add_argument("output_path", type=Path)
-    for name in ("length", "width", "radius", "side", "height", "width1", "width2"):
+    for name in ("length", "width", "radius", "side", "height", "width1", "width2", "diameter"):
         parser.add_argument(f"--{name}", type=float, metavar="M")
     parser.add_argument("--angle-deg", type=float, help="Angle between the dihedral panels.")
+    parser.add_argument("--thickness", type=float, default=0, metavar="M",
+                        help="Ogive wall thickness. Zero (default) makes a sheet.")
     parser.add_argument("--open-top", action="store_true", help="Omit the cylinder's top cap.")
     parser.add_argument("--rotation-deg", type=float, nargs=3, default=(0, 0, 0), metavar=("X", "Y", "Z"))
     parser.add_argument("--rotation-center-m", type=float, nargs=3, default=(0, 0, 0), metavar=("X", "Y", "Z"))
