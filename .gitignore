@@ -1,43 +1,12 @@
-# Computer-specific runtime, cache and editor state
+# Python environment and caches
 .venv/
-.tools/
-.cache/
-**/__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.vscode/
-.idea/
-.env
-.env.*
-!.env.example
+__pycache__/
 
-# User CAD files and generated data; small reviewed examples can be added explicitly
-**/outputs/
+# Generated STEP, NAS, and reports
+output/
 *.step
 *.stp
-*.iges
-*.igs
-*.brep
-*.msh
 *.nas
-*.bdf
-*.stl
-!**/examples/*.nas
-*.npy
-*.npz
-*.pt
-*.pth
-*.ckpt
-*.onnx
-
-# Distribution files and temporary artifacts
-*.exe
-*.dll
-*.zip
-*.7z
-*.log
-*.tmp
-*.bak
-Thumbs.db
-.DS_Store
+*_report.html
+*_report.csv
+*_report.elements.csv
