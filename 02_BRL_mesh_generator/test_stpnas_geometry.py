@@ -7,15 +7,22 @@ from pathlib import Path
 
 from evaluate_nas import write_mesh_report
 from make_geometry import make_geometry
-from tessellate_step import MESH_VARIANTS, preview_nas_files, tessellate_step
+from tessellate_step import build_mesh_variants, preview_nas_files, tessellate_step
 
 
 # ------------------------------------------------------------
 # Shape settings. Dimensions and the rotation center are in m.
 # ------------------------------------------------------------
+SHAPE = "cylinder"  # "cylinder" or "ogive"
 RADIUS = 0.2
 HEIGHT = 0.6
 OPEN_TOP = False
+
+OGIVE_DIAMETER = 0.2
+OGIVE_LENGTH = 0.3
+OGIVE_THICKNESS = 0.0  # Zero makes an open sheet.
+OGIVE_TIP_MIN_SIZE_M = 0.003  # Fallback only for curvature sizing with MIN_SIZE_M = 0.
+
 ROTATION_DEG = (0.0, 0.0, 0.0)
 ROTATION_CENTER_M = (0.0, 0.0, 0.0)
 
@@ -39,15 +46,24 @@ def main():
             preview_nas_files(paths)
         return
 
-    top = "open" if OPEN_TOP else "closed"
-    output = OUTPUT_DIRECTORY / f"cylinder_r_{RADIUS}_h_{HEIGHT}_{top}.step"
+    if SHAPE == "cylinder":
+        top = "open" if OPEN_TOP else "closed"
+        stem = f"cylinder_r_{RADIUS}_h_{HEIGHT}_{top}"
+        dimensions = dict(radius=RADIUS, height=HEIGHT, open_top=OPEN_TOP)
+        sew_faces = OPEN_TOP
+        variants = build_mesh_variants()
+    elif SHAPE == "ogive":
+        stem = f"ogive_d_{OGIVE_DIAMETER}_l_{OGIVE_LENGTH}_t_{OGIVE_THICKNESS}"
+        dimensions = dict(diameter=OGIVE_DIAMETER, length=OGIVE_LENGTH, thickness=OGIVE_THICKNESS)
+        sew_faces = OGIVE_THICKNESS == 0
+        variants = build_mesh_variants(curvature_floor_m=OGIVE_TIP_MIN_SIZE_M)
+    else:
+        raise ValueError('SHAPE must be "cylinder" or "ogive".')
 
     path = make_geometry(
-        "cylinder",
-        output,
-        radius=RADIUS,
-        height=HEIGHT,
-        open_top=OPEN_TOP,
+        SHAPE,
+        OUTPUT_DIRECTORY / f"{stem}.step",
+        **dimensions,
         rotation_deg=ROTATION_DEG,
         rotation_center_m=ROTATION_CENTER_M,
         overwrite=True,
@@ -55,15 +71,15 @@ def main():
     outputs = tessellate_step(
         path,
         OUTPUT_DIRECTORY,
-        MESH_VARIANTS,
-        sew_faces=OPEN_TOP,
+        variants,
+        sew_faces=sew_faces,
         view_variant=VIEW_VARIANT,
     )
     if EVALUATE:
         write_mesh_report(
             outputs.values(),
             OUTPUT_DIRECTORY / f"{path.stem}_mesh_report.html",
-            settings={nas_path: MESH_VARIANTS[name] for name, nas_path in outputs.items()},
+            settings={nas_path: variants[name] for name, nas_path in outputs.items()},
         )
     if VIEW:
         if VIEW_VARIANT == "all":
